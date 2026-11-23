@@ -1,7 +1,7 @@
 """Run an on-demand Microsoft Defender scan on an isolated temporary copy.
 
-This module never executes submitted bytes. A named detection is returned only
-when Defender records a matching event for the unique temporary sample path.
+This module never executes submitted bytes. It scans a temporary copy and
+confirms results from Defender events or the output of the targeted scan.
 """
 
 from __future__ import annotations
@@ -24,13 +24,16 @@ SCAN_TIMEOUT_SECONDS = 120
 EVENT_QUERY_WINDOW_MS = 600_000
 
 
-def _unavailable(note: str) -> dict[str, Any]:
-    return {
+def _unavailable(note: str, exclusion_check: str | None = None) -> dict[str, Any]:
+    result = {
         "status": "UNAVAILABLE",
         "engine": ENGINE_NAME,
         "detections": [],
         "note": note,
     }
+    if exclusion_check is not None:
+        result["exclusion_check"] = exclusion_check
+    return result
 
 
 def _find_mpcmdrun() -> str | None:
@@ -173,13 +176,15 @@ def _query_scan_events(wevtutil: str, path_token: str) -> tuple[bool, list[dict[
 
 
 def _poll_scan_events(
-    wevtutil: str,
+    wevtutil: str | None,
     path_token: str,
     attempts: int = 4,
     delay_seconds: float = 0.35,
     stop_when_confirmed: bool = False,
 ) -> tuple[bool, list[dict[str, Any]], bool, bool]:
     """Poll briefly for a path-matched detection event that may arrive late."""
+    if not wevtutil:
+        return False, [], False, False
     attempts = min(max(1, attempts), 4)
     for attempt in range(attempts):
         log_readable, detections, scan_confirmed, scan_failed = _query_scan_events(wevtutil, path_token)
@@ -192,7 +197,7 @@ def _poll_scan_events(
     return log_readable, detections, scan_confirmed, scan_failed
 
 
-def _check_exclusion(mpcmdrun: str, sample_path: Path) -> bool | None:
+def _check_exclusion(mpcmdrun: str, sample_path: Path) -> bool | None | str:
     """Return True if excluded, False if eligible, or None if unknown."""
     try:
         result = subprocess.run(
@@ -203,9 +208,23 @@ def _check_exclusion(mpcmdrun: str, sample_path: Path) -> bool | None:
             cwd=str(Path(mpcmdrun).parent),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except PermissionError:
+        return "ACCESS_DENIED"
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 5 or exc.errno == 5:
+            return "ACCESS_DENIED"
         return None
-    output = (result.stdout + result.stderr).decode("utf-8", errors="replace").casefold()
+    except subprocess.TimeoutExpired:
+        return None
+    output = _scan_output_text(result).casefold()
+    denied_markers = (
+        "access is denied", "access denied", "permission denied", "unauthorized",
+        "insufficient privilege", "insufficient privileges", "insufficient rights", "requires elevation",
+        "requires administrator", "administrator privileges", "administrator rights",
+        "0x80070005", "error 5",
+    )
+    if result.returncode in {5, 2147942405, -2147024891} or any(marker in output for marker in denied_markers):
+        return "ACCESS_DENIED"
     if "is excluded" in output and "is not excluded" not in output:
         return True
     if "is not excluded" in output:
@@ -213,47 +232,109 @@ def _check_exclusion(mpcmdrun: str, sample_path: Path) -> bool | None:
     return None
 
 
-def _detection_result(detections: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
+def _detection_result(
+    detections: list[dict[str, Any]],
+    exclusion_check: str | None = None,
+    result_source: str = "Windows Defender event log",
+) -> dict[str, Any]:
+    result = {
         "status": "DETECTED",
         "engine": ENGINE_NAME,
         "detections": detections,
-        "note": "Microsoft Defender reported a matching detection for the temporary scan copy.",
+        "note": f"Microsoft Defender reported a detection in the temporary scan copy ({result_source}).",
     }
+    if exclusion_check is not None:
+        result["exclusion_check"] = exclusion_check
+    return result
+
+
+def _scan_output_text(scan_result: Any) -> str:
+    parts: list[str] = []
+    for value in (getattr(scan_result, "stdout", b""), getattr(scan_result, "stderr", b"")):
+        if isinstance(value, bytes):
+            parts.append(value.decode("utf-8", errors="replace"))
+        elif isinstance(value, str):
+            parts.append(value)
+    return "\n".join(part for part in parts if part)
+
+
+def _stdout_scan_verdict(scan_result: Any, sample_path: Path) -> tuple[str | None, list[dict[str, Any]]]:
+    """Interpret a targeted MpCmdRun result when the event log is unavailable."""
+    return_code = getattr(scan_result, "returncode", None)
+    if return_code not in (0, 2):
+        return None, []
+
+    output = _scan_output_text(scan_result)
+    normalized = re.sub(r"\s+", " ", output.casefold())
+    no_threats = re.search(
+        r"\b(?:found\s+(?:no|0)\s+threats?|no\s+(?:malware|threats?)\s+(?:were\s+)?found|"
+        r"0\s+threats?\s+found|no\s+threats?\s+detected)\b",
+        normalized,
+    )
+    if no_threats:
+        return ("NO_DETECTION", []) if return_code == 0 else (None, [])
+
+    threats_found = re.search(
+        r"\b(?:found\s+(?:(?:\d+)\s+)?threats?|threats?\s+(?:found|detected)|"
+        r"detected\s+(?:(?:\d+)\s+)?threats?|malware\s+(?:found|detected))\b",
+        normalized,
+    )
+    if not threats_found:
+        return None, []
+
+    names: list[str] = []
+    name_patterns = (
+        r"(?im)^\s*Threat\s*Name\s*[:=]\s*([^\r\n]+)",
+        r"(?im)^\s*ThreatName\s*[:=]\s*([^\r\n]+)",
+        r"(?im)^\s*(?:Found|Detected)\s+Threat\s*[:=]\s*([^\r\n]+)",
+        r"(?im)^\s*Threat\s+Detected\s*[:=]\s*([^\r\n]+)",
+        r"(?im)^\s*Threat\s*[:=]\s*([^\r\n]+)",
+        r"(?im)^\s*Malware\s+(?:Found|Detected)\s*[:=]\s*([^\r\n]+)",
+        r"(?im)^\s*Threats?\s+found\s*[:=]\s*([^\r\n]+)",
+    )
+    for pattern in name_patterns:
+        for match in re.finditer(pattern, output):
+            name = match.group(1).strip().strip("'\"").rstrip(".")
+            if name and name.casefold() not in {item.casefold() for item in names}:
+                names.append(name)
+
+    if not names:
+        names = ["Microsoft Defender detection"]
+    detections = [{
+        "threat_name": name,
+        "severity": None,
+        "category": None,
+        "detection_type": "Custom file scan",
+        "detection_source": "MpCmdRun output",
+        "signature_version": None,
+        "engine_version": None,
+        "detected_at": None,
+        "file_path": str(sample_path),
+    } for name in names[:20]]
+    return "DETECTED", detections
 
 
 def _stdout_confirms_no_threats(scan_result: Any, sample_path: Path) -> bool:
     """Use exact scan output as secondary confirmation when event correlation is incomplete."""
-    if scan_result.returncode != 0:
-        return False
-    output = (scan_result.stdout or b"") + (scan_result.stderr or b"")
-    text = re.sub(r"\s+", " ", output.decode("utf-8", errors="replace").casefold())
-    path_pattern = re.escape(str(sample_path).casefold())
-    clean_result = re.compile(rf"\bscanning\s+['\"]?{path_pattern}['\"]?\s+found\s+no\s+threats\b")
-    return clean_result.search(text) is not None
+    verdict, _ = _stdout_scan_verdict(scan_result, sample_path)
+    return verdict == "NO_DETECTION"
 
 
 def scan_with_defender(data: bytes, filename: str) -> dict[str, Any]:
-    """Scan a temporary copy using Defender and read matching Event ID 1116s.
-
-    A successful scan with a readable event log and no matching detection is
-    reported as NO_DETECTION. Any incomplete scan or unreadable event log is
-    UNAVAILABLE; it is never treated as a clean result.
-    """
+    """Scan a temporary copy using Defender, preferring events and scan output."""
     if os.name != "nt":
         return _unavailable("Microsoft Defender file scanning is available only through the Windows local service.")
 
     mpcmdrun = _find_mpcmdrun()
-    wevtutil = _find_wevtutil()
     if not mpcmdrun:
         return _unavailable("Microsoft Defender's scan command was not found on this computer.")
-    if not wevtutil:
-        return _unavailable("Windows event-log tools are unavailable, so a scan result cannot be confirmed.")
+    wevtutil = _find_wevtutil()
 
     suffix = Path(filename.replace("\\", "/")).suffix
     if not re.fullmatch(r"\.[A-Za-z0-9]{1,16}", suffix):
         suffix = ".bin"
 
+    exclusion_check = "not checked"
     try:
         with tempfile.TemporaryDirectory(prefix="deeptrace-defender-") as temp_dir:
             path_token = Path(temp_dir).name
@@ -261,22 +342,24 @@ def scan_with_defender(data: bytes, filename: str) -> dict[str, Any]:
             try:
                 sample_path.write_bytes(data)
             except OSError:
-                _, detections, _, _ = _poll_scan_events(wevtutil, path_token)
-                if detections:
-                    return _detection_result(detections)
-                return _unavailable("A temporary copy could not be prepared for the Defender scan.")
+                return _unavailable("A temporary copy could not be prepared for the Defender scan.", exclusion_check)
             exclusion = _check_exclusion(mpcmdrun, sample_path)
-            if exclusion is True or exclusion is None:
+            if exclusion == "ACCESS_DENIED":
+                exclusion_check = "skipped (requires admin)"
+            elif exclusion is False:
+                exclusion_check = "not excluded"
+            elif exclusion is True:
+                exclusion_check = "excluded"
+            else:
+                exclusion_check = "unavailable"
+            if exclusion is None:
                 _, detections, _, _ = _poll_scan_events(wevtutil, path_token)
                 if detections:
-                    return _detection_result(detections)
-            if exclusion is True:
-                return _unavailable("Defender reports that the temporary scan path is excluded, so the file was not verified.")
-            if exclusion is None:
-                return _unavailable("Defender's scan exclusion status could not be checked, so the file was not verified.")
+                    return _detection_result(detections, exclusion_check)
+                return _unavailable("Defender's scan exclusion status could not be checked.", exclusion_check)
             try:
                 scan_result = subprocess.run(
-                    [mpcmdrun, "-Scan", "-ScanType", "3", "-File", str(sample_path)],
+                    [mpcmdrun, "-Scan", "-ScanType", "3", "-File", str(sample_path), "-DisableRemediation"],
                     capture_output=True,
                     timeout=SCAN_TIMEOUT_SECONDS,
                     check=False,
@@ -286,14 +369,14 @@ def scan_with_defender(data: bytes, filename: str) -> dict[str, Any]:
             except subprocess.TimeoutExpired:
                 _, detections, _, _ = _poll_scan_events(wevtutil, path_token)
                 if detections:
-                    return _detection_result(detections)
-                return _unavailable("The Defender scan did not finish within two minutes.")
+                    return _detection_result(detections, exclusion_check)
+                return _unavailable("The Defender scan did not finish within two minutes.", exclusion_check)
             except OSError:
                 logging.getLogger(__name__).exception("Could not start Microsoft Defender scan")
                 _, detections, _, _ = _poll_scan_events(wevtutil, path_token)
                 if detections:
-                    return _detection_result(detections)
-                return _unavailable("Microsoft Defender could not start a scan on the temporary file copy.")
+                    return _detection_result(detections, exclusion_check)
+                return _unavailable("Microsoft Defender could not start a scan on the temporary file copy.", exclusion_check)
 
             log_readable, detections, scan_confirmed, scan_failed = _poll_scan_events(
                 wevtutil,
@@ -301,20 +384,23 @@ def scan_with_defender(data: bytes, filename: str) -> dict[str, Any]:
                 stop_when_confirmed=scan_result.returncode == 0,
             )
             if detections:
-                return _detection_result(detections)
-            stdout_confirms_clean = _stdout_confirms_no_threats(scan_result, sample_path)
-            if scan_result.returncode == 0 and log_readable and (scan_confirmed or stdout_confirms_clean) and not scan_failed:
+                return _detection_result(detections, exclusion_check)
+            stdout_verdict, stdout_detections = _stdout_scan_verdict(scan_result, sample_path)
+            if stdout_verdict == "DETECTED":
+                return _detection_result(stdout_detections, exclusion_check, "MpCmdRun output")
+            if scan_result.returncode == 0 and (scan_confirmed or stdout_verdict == "NO_DETECTION") and not scan_failed:
                 return {
                     "status": "NO_DETECTION",
                     "engine": ENGINE_NAME,
                     "detections": [],
-                    "note": "The scan completed with no matching detection. This does not prove the file is safe.",
+                    "note": "MpCmdRun confirmed that no threats were found." if stdout_verdict == "NO_DETECTION" else "Microsoft Defender completed the scan with no matching detection.",
+                    "exclusion_check": exclusion_check,
                 }
             if not log_readable:
-                return _unavailable("The scan ran, but Windows did not provide readable detection events, so the result cannot be confirmed.")
+                return _unavailable("The scan ran, but Windows did not provide readable detection events.", exclusion_check)
             if not scan_confirmed or scan_failed:
-                return _unavailable("The scan did not produce a matching Defender completion record, so the file was not verified.")
-            return _unavailable("Microsoft Defender did not complete the scan successfully.")
+                return _unavailable("The scan did not produce a matching Defender completion record.", exclusion_check)
+            return _unavailable("Microsoft Defender did not complete the scan successfully.", exclusion_check)
     except OSError:
         logging.getLogger(__name__).exception("Could not prepare temporary Defender scan copy")
         return _unavailable("A temporary copy could not be prepared for the Defender scan.")

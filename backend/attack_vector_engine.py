@@ -178,8 +178,8 @@ def reconstruct_attack_vector(
     download_record: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Extract indicators without claiming host provenance or live network activity."""
-    discovered_ips = [s["value"] for s in extracted_strings if s["category"] == "NETWORK_IP"]
-    discovered_urls = [s["value"] for s in extracted_strings if s["category"] == "NETWORK_URL"]
+    discovered_ips = list(dict.fromkeys(s["value"] for s in extracted_strings if s["category"] == "NETWORK_IP"))
+    discovered_urls = list(dict.fromkeys(s["value"] for s in extracted_strings if s["category"] == "NETWORK_URL"))
     discovered_pdbs = [s["value"] for s in extracted_strings if s["category"] == "DEBUG_PDB"]
     origin_metadata = origin_metadata or {}
     zone_id = origin_metadata.get("zone_id")
@@ -189,10 +189,10 @@ def reconstruct_attack_vector(
     source_origin = {
         "zone_id": zone_id,
         "zone_desc": zone_descriptions.get(zone_id),
-        "host_url": recorded_host_url or (download_record or {}).get("final_url") or (discovered_urls[0] if discovered_urls else None),
-        "host_url_source": "Zone.Identifier HostUrl" if recorded_host_url else "Browser download URL" if download_record else ("Extracted file string" if discovered_urls else None),
+        "host_url": recorded_host_url or (download_record or {}).get("final_url"),
+        "host_url_source": "Zone.Identifier HostUrl" if recorded_host_url else "Browser download URL" if download_record else None,
         "referrer_url": origin_metadata.get("referrer_url") or (download_record or {}).get("referrer_url"),
-        "staging_ip": discovered_ips[0] if discovered_ips else None,
+        "staging_ip": None,
         "staging_port": None,
         "user_agent": None,
         "browser": (download_record or {}).get("browser"),
@@ -212,7 +212,7 @@ def reconstruct_attack_vector(
     if download_record:
         indicators.append(f"{download_record['browser']} download history contains a completed record matching the selected file ({download_record.get('match_basis', 'path match')}).")
     if discovered_urls or discovered_ips:
-        indicators.append("Network-like strings were observed in the file; no connection or origin is confirmed.")
+        indicators.append(f"Embedded file strings: {len(discovered_urls)} URL{'' if len(discovered_urls) == 1 else 's'} and {len(discovered_ips)} IPv4 address{'' if len(discovered_ips) == 1 else 'es'}.")
     if corruption_info.get("is_corrupted"):
         indicators.append("Structural anomalies were observed in the file container.")
     if download_record:
@@ -226,7 +226,10 @@ def reconstruct_attack_vector(
     elif zone_id == 3:
         likely_vector, confidence = "Internet-origin file", "Low"
         delivery_description = "Zone.Identifier marks the file as Internet-origin. No source URL or delivery mechanism is available."
+    elif recorded_host_url:
+        likely_vector, confidence = "Download source URL recorded", "Medium"
+        delivery_description = "Zone.Identifier contains a source URL."
     else:
-        likely_vector, confidence = "Unable to determine", "Insufficient evidence"
-        delivery_description = "Host-origin metadata does not establish a delivery mechanism. Browser, email, removable media, or endpoint records may be needed."
+        likely_vector, confidence = "", "Insufficient evidence"
+        delivery_description = ""
     return {"likely_entry_vector": likely_vector, "vector_confidence": confidence, "supporting_evidence": indicators, "delivery_method": "BROWSER_DOWNLOAD" if download_record else "INTERNET_DOWNLOAD" if zone_id == 3 and recorded_host_url else "UNKNOWN", "delivery_description": delivery_description, "mitre_initial_access": "Not established by available acquisition evidence", "source_origin": source_origin, "kill_chain_steps": [], "extracted_pdbs": discovered_pdbs, "extracted_ips": discovered_ips, "extracted_urls": discovered_urls}
